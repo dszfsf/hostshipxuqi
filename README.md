@@ -48,7 +48,7 @@
    - URL: `https://api.github.com/repos/<owner>/<repo>/actions/workflows/renew.yml/dispatches`
    - Method: `POST`，Header `Authorization: Bearer <fine-grained PAT，actions:write>` + `Content-Type: application/json`
    - Body: `{"ref":"main"}` → `204` 即触发成功
-   - 频率：每天 06:45 / 18:45 UTC（脚本自己守门，多余的点会静默跳过）
+   - 频率：每天北京时间 14:00（UTC 06:00）
 
 ## 多台服务器（2 号腿）
 
@@ -60,7 +60,7 @@
 - 两条腿都调同一个 `renew.py`，靠环境变量区分；`HS_LABEL` 只用来给 TG 消息加前缀，例如
   `[host-ship 2号 btpphs2-node] ✅ host-ship 续期成功：10 天 → 14 天（2 轮）`
 
-> 2 号腿的部署记录（2026-12-16）：账号 `btpphs2`、服务器 `btpphs2-node`（`#e25c8a2f`，DE-02 节点）。
+> 2 号腿的部署记录（2026-12-16）：账号 `btpphs2`、服务器 `btpphs2-node`（`#e25c8a2f`、DE-02 节点）。
 > 注意 DE-02 这台母机 2026-12 起多次整机闪断 —— 那属于平台侧故障，续期腿（纯面板数据库操作）不受影响。
 
 ## 本地自测
