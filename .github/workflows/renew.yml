@@ -5,7 +5,7 @@ name: host-ship 自动续期
 # GitHub 原生 schedule 经常丢 tick，真正的定时靠 cron-job.org 外部触发 workflow_dispatch（见 README）。
 on:
   schedule:
-    - cron: '0 6 * * *' # 北京时间 14:00（UTC 06:00）
+    - cron: '22 6 * * *' # 北京时间 14:00（UTC 06:00）
   workflow_dispatch:
     inputs:
       smoke:
