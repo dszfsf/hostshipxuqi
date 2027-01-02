@@ -19,11 +19,10 @@
 
 | 情况 | 动作 |
 |---|---|
-| 剩余 > `HS_MIN_DAYS`（默认 10） | 静默跳过，不打 TG |
-| 剩余 ≤ 10 | 续期到封顶（最多 `HS_MAX_ROUNDS`，默认 2 轮） |
-| 成功（天数真的涨了） | 打 1 条 TG：`before → after`、轮数、仓库地址 |
-| 已到封顶 / 本来就达标 | **静默结束**，不告警（旧版会误报） |
-| 真失败 / 被停用 / 固定到期日 | 打 TG 告警 + `exit 1`（Actions 变红） |
+| 每次运行 | 都尝试续期到封顶（最多 `HS_MAX_ROUNDS`，默认 2 轮），不再按剩余天数守门跳过 |
+| 成功（天数真的涨了） | 发 1 条通知（TG + 企业微信）：`before → after`、轮数、仓库地址 |
+| 已到封顶 / 本来就达标 | 发 1 条状态通知「已达续期封顶，剩余 X 天」，不告警 |
+| 真失败 / 被停用 / 固定到期日 | 发通知告警 + `exit 1`（Actions 变红） |
 
 ## 部署 / 配置
 
@@ -40,15 +39,17 @@
 | `TG_BOT_TOKEN` | Telegram bot token |
 | `TG_CHAT_ID` | 通知目标 chat id |
 | `TG_THREAD_ID` | （可选）话题线程 id；DM 无话题时留空即可 |
+| `WECOM_WEBHOOK_URL` | （可选）企业微信群机器人 webhook 完整地址，与 TG 可同时配置 |
+| `WECOM_WEBHOOK_KEY` | （可选）企业微信群机器人 key（与 WECOM_WEBHOOK_URL 二选一） |
 
-环境变量（workflow 里已设，本地可调）：`HS_MIN_DAYS=10`（守门阈值）、`HS_TOPUP_DAYS=14`（目标天数）、`HS_MAX_ROUNDS=2`、`HS_COOLDOWN=65`。
+环境变量（workflow 里已设，本地可调）：`HS_TOPUP_DAYS=14`（目标天数）、`HS_MAX_ROUNDS=2`、`HS_COOLDOWN=65`。企业微信群机器人不要开启「加签」，webhook 只填 Secrets。
 
 3. 手动试跑：`Actions → 自动续期 → Run workflow`
 4. **定时靠 cron-job.org 外部触发**（GitHub 原生 schedule 经常丢 tick）：
    - URL: `https://api.github.com/repos/<owner>/<repo>/actions/workflows/renew.yml/dispatches`
    - Method: `POST`，Header `Authorization: Bearer <fine-grained PAT，actions:write>` + `Content-Type: application/json`
    - Body: `{"ref":"main"}` → `204` 即触发成功
-   - 频率：每天北京时间 14:00（UTC 06:00）
+   - 频率：每 4 天一次（与 workflow 里 GitHub schedule 的 `*/4` 保持一致；外部触发不改的话仍会每天跑）
 
 ## 多台服务器（2 号腿）
 
@@ -57,7 +58,7 @@
 
 - `renew.yml` → 1 号：`HS_API_KEY` / `HS_UUID`（cron-job.org job `8630217`）
 - `renew-2.yml` → 2 号：`HS2_API_KEY` / `HS2_UUID`（cron-job.org job 另建一条）
-- 两条腿都调同一个 `renew.py`，靠环境变量区分；`HS_LABEL` 只用来给 TG 消息加前缀，例如
+- 两条腿都调同一个 `renew.py`，靠环境变量区分；`HS_LABEL` 只用来给通知消息加前缀，例如
   `[host-ship 2号 btpphs2-node] ✅ host-ship 续期成功：10 天 → 14 天（2 轮）`
 
 > 2 号腿的部署记录（2026-12-16）：账号 `btpphs2`、服务器 `btpphs2-node`（`#e25c8a2f`、DE-02 节点）。
@@ -68,7 +69,7 @@
 ```bash
 HS_API_KEY=ptlc_xxx HS_UUID=xxxx-... python3 renew.py
 ```
-（不带 TG_* 时只在 stdout 打印，不发通知）
+（不带 TG_*/WECOM_* 时只在 stdout 打印，不发通知）
 
 只验证「能打到 /renew、不改天数」：`HS_SMOKE=1 python3 renew.py`
 只验证通知链路、不碰面板：`HS_NOTIFY_TEST=1 python3 renew.py`
