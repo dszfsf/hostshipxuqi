@@ -10,11 +10,11 @@ host-ship.com 免费服务器自动续期（Jexactyl 面板 client API，纯 HTT
   所以脚本不写死「封顶是多少」：续到 at_cap() 认出的 400 就停，或到 TOPUP_DAYS 就停。
 
 行为:
-  - 剩余天数 > HS_MIN_DAYS  -> 静默跳过（只打印，不发 TG）
-  - 否则续到封顶（最多 HS_MAX_ROUNDS 轮）
-  - 成功发 1 条精简 TG；「已到封顶」是正常状态、不告警；真出错才告警并 exit 1
-环境变量: HS_API_KEY HS_UUID [HS_LABEL] [HS_BASE] [HS_MIN_DAYS] [HS_TOPUP_DAYS] [HS_MAX_ROUNDS]
-          [TG_BOT_TOKEN] [TG_CHAT_ID] [TG_THREAD_ID]
+  - 每次运行都尝试续到封顶（最多 HS_MAX_ROUNDS 轮），不再按剩余天数守门跳过
+  - 续期成功 / 已到封顶 / 真出错都发通知（Telegram + 企业微信，配哪个发哪个）；
+    「已到封顶」是正常状态、只报状态不告警；真出错才告警并 exit 1
+环境变量: HS_API_KEY HS_UUID [HS_LABEL] [HS_BASE] [HS_TOPUP_DAYS] [HS_MAX_ROUNDS]
+          [TG_BOT_TOKEN] [TG_CHAT_ID] [TG_THREAD_ID] [WECOM_WEBHOOK_URL] [WECOM_WEBHOOK_KEY]
 """
 import json
 import os
@@ -26,7 +26,6 @@ import urllib.request
 BASE = os.environ.get("HS_BASE", "https://panel.host-ship.com").rstrip("/")
 KEY = os.environ.get("HS_API_KEY", "")
 UUID = os.environ.get("HS_UUID", "")
-MIN_DAYS = int(os.environ.get("HS_MIN_DAYS", "10"))
 TOPUP_DAYS = int(os.environ.get("HS_TOPUP_DAYS", "14"))
 MAX_ROUNDS = int(os.environ.get("HS_MAX_ROUNDS", "2"))
 COOLDOWN = int(os.environ.get("HS_COOLDOWN", "65"))
@@ -34,7 +33,9 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "btpp03/hostship-renew")
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT_ID", "")
 TG_THREAD = os.environ.get("TG_THREAD_ID", "")
-LABEL = os.environ.get("HS_LABEL", "").strip()   # 多台服务器时用来区分 TG 消息
+WECOM_URL = os.environ.get("WECOM_WEBHOOK_URL", "").strip()  # 企业微信群机器人 webhook 完整地址(可选)
+WECOM_KEY = os.environ.get("WECOM_WEBHOOK_KEY", "").strip()  # 企业微信群机器人 key(可选,与上二选一)
+LABEL = os.environ.get("HS_LABEL", "").strip()   # 多台服务器时用来区分通知消息
 
 
 def log(*a):
@@ -91,12 +92,10 @@ def at_cap(status, text):
     return "cannot add more than" in low and "days" in low
 
 
-def tg(text):
+def _send_tg(text):
     if not TG_TOKEN or not TG_CHAT:
-        log("[tg] 未配置 TG_BOT_TOKEN/TG_CHAT_ID，跳过通知")
+        log("[tg] 未配置 TG_BOT_TOKEN/TG_CHAT_ID，跳过 Telegram 通知")
         return
-    if LABEL:
-        text = "[%s] %s" % (LABEL, text)
     import urllib.parse
     for extra in ([{"message_thread_id": TG_THREAD}] if TG_THREAD else []) + [{}]:
         data = {"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": "true"}
@@ -116,13 +115,74 @@ def tg(text):
     log("[tg] 全部尝试失败")
 
 
+def _wecom_url():
+    if WECOM_URL:
+        # 填完整地址直接用；只填了 key 也认
+        if WECOM_URL.startswith("http"):
+            return WECOM_URL
+        return "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + WECOM_URL
+    if WECOM_KEY:
+        return "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + WECOM_KEY
+    return ""
+
+
+def _truncate_utf8(text, max_bytes):
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", "ignore")
+
+
+def _send_wecom(text):
+    url = _wecom_url()
+    if not url:
+        log("[wecom] 未配置 WECOM_WEBHOOK_URL/WECOM_WEBHOOK_KEY，跳过企业微信通知")
+        return
+    # 先发 markdown（上限 4096 字节），被拒再降级纯文本（上限 2048 字节）
+    attempts = [
+        ("markdown", {"msgtype": "markdown",
+                      "markdown": {"content": _truncate_utf8(text, 4000)}}),
+        ("text", {"msgtype": "text",
+                  "text": {"content": _truncate_utf8(text, 2000)}}),
+    ]
+    for msgtype, payload in attempts:
+        try:
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode("utf-8"), method="POST")
+            req.add_header("Content-Type", "application/json")
+            with urllib.request.urlopen(req, timeout=20) as r:
+                j = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+            if j.get("errcode") == 0:
+                log("[wecom] sent (%s)" % msgtype)
+                return
+            log("[wecom] api error (%s): %s" % (msgtype, j))
+        except Exception as e:
+            log("[wecom] send failed (%s): %s" % (msgtype, e))
+    log("[wecom] 全部尝试失败")
+
+
+def notify(text):
+    """向所有已配置渠道发通知（Telegram + 企业微信）；任一失败不影响另一个。"""
+    if LABEL:
+        text = "[%s] %s" % (LABEL, text)
+    for sender in (_send_tg, _send_wecom):
+        try:
+            sender(text)
+        except Exception as e:
+            log("[notify] send failed: %s" % e)
+
+
+# 兼容旧调用名
+tg = notify
+
+
 def main():
     if not KEY or not UUID:
         log("!! 缺少 HS_API_KEY / HS_UUID")
         return 2
     if os.environ.get("HS_NOTIFY_TEST") == "1":
-        # 只测通知链路，不碰面板
-        tg("✅ host-ship 通知链路测试\n仓库 %s\n（这条是手动触发的测试消息）" % REPO)
+        # 只测通知链路（TG + 企业微信），不碰面板
+        notify("✅ host-ship 通知链路测试\n仓库 %s\n（这条是手动触发的测试消息）" % REPO)
         log("NOTIFY-TEST done")
         return 0
     st = info()
@@ -131,7 +191,7 @@ def main():
         % (st["days"], st["renewable"], st["locked"], st["cooldown"], st["suspended"]))
 
     if os.environ.get("HS_SMOKE") == "1":
-        # 冒烟测试：只证明 runner 能真的打到 /renew，不改天数、不发 TG
+        # 冒烟测试：只证明 runner 能真的打到 /renew，不改天数、不发通知
         s, t = renew_once()
         log("SMOKE POST /renew -> HTTP %s %s" % (s, t[:200]))
         time.sleep(3)
@@ -140,21 +200,18 @@ def main():
         return 0
 
     if st["suspended"]:
-        tg("❌ host-ship 服务器已被停用（%s #%s），需要手动登录面板处理\n%s" % (st["name"], st["name_id"], BASE))
+        notify("❌ host-ship 服务器已被停用（%s #%s），需要手动登录面板处理\n%s" % (st["name"], st["name_id"], BASE))
         return 1
     if st["locked"]:
-        tg("⚠️ host-ship 服务器是固定到期日（不可自助续期）：%s\n%s" % (st["delete_at"], BASE))
+        notify("⚠️ host-ship 服务器是固定到期日（不可自助续期）：%s\n%s" % (st["delete_at"], BASE))
         return 1
     if not st["renewable"]:
         log("non-renewable（付费计划？）→ 跳过")
         return 0
     if st["days"] is None:
         log("!! 面板没返回 renewal 字段，放弃")
+        notify("⚠️ host-ship 面板没返回剩余天数，续期未执行\n%s" % BASE)
         return 1
-    if st["days"] > MIN_DAYS:
-        log("剩余 %s 天 > %s 天 → 静默跳过" % (st["days"], MIN_DAYS))
-        return 0
-
     before = st["days"]
     cur = before
     rounds = 0
@@ -173,7 +230,7 @@ def main():
                 log("面板已到续期封顶（正常拒绝），无需再续")
                 cap_hit = True
                 break
-            tg("❌ host-ship 续期失败：HTTP %s %s\n%s" % (s, t[:200], BASE))
+            notify("❌ host-ship 续期失败：HTTP %s %s\n%s" % (s, t[:200], BASE))
             return 1
         rounds += 1
         time.sleep(COOLDOWN)          # 面板冷却 60s
@@ -185,14 +242,16 @@ def main():
 
     gained = (cur - before) if isinstance(cur, int) and isinstance(before, int) else None
     if rounds and gained and gained > 0:
-        tg("✅ host-ship 续期成功：%s 天 → %s 天（%s 轮）\n📦 %s/%s" % (before, cur, rounds, "https://github.com", REPO))
+        notify("✅ host-ship 续期成功：%s 天 → %s 天（%s 轮）\n📦 %s/%s" % (before, cur, rounds, "https://github.com", REPO))
         log("OK 续期成功 %s -> %s" % (before, cur))
         return 0
-    # 已到封顶 / 本来就达标：不是故障，静默结束（旧版在这里会误发「没生效」告警）
+    # 已到封顶 / 本来就达标：不是故障，报一条状态通知（不再静默）
     if cap_hit or (isinstance(cur, int) and cur >= TOPUP_DAYS):
         log("无需续期：剩余 %s 天，已达面板封顶/目标（%s 天）" % (cur, TOPUP_DAYS))
+        notify("ℹ️ host-ship 已达续期封顶：剩余 %s 天，无需续期\n📦 %s/%s"
+               % (cur, "https://github.com", REPO))
         return 0
-    tg("⚠️ host-ship 续期没生效：续了 %s 轮，天数 %s -> %s\n%s/server/%s" % (rounds, before, cur, BASE, st["name_id"]))
+    notify("⚠️ host-ship 续期没生效：续了 %s 轮，天数 %s -> %s\n%s/server/%s" % (rounds, before, cur, BASE, st["name_id"]))
     log("!! 续期未生效")
     return 1
 
@@ -202,5 +261,5 @@ if __name__ == "__main__":
         sys.exit(main())
     except Exception as e:
         log("FATAL %s" % e)
-        tg("❌ host-ship 续期脚本异常：%s" % e)
+        notify("❌ host-ship 续期脚本异常：%s" % e)
         sys.exit(1)
